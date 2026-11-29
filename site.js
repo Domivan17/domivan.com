@@ -3627,7 +3627,7 @@
         + '<p class="pn-note ps-help" hidden>' + esc(T.pv_help) + ' <a href="mailto:support@domivan.com">support@domivan.com</a></p>'
         + '<p class="pn-note">' + esc(T.pv_by) + ' <a href="#login/privacy">' + esc(T.pn_privacy) + '</a></p></form></div>'
         + '<div class="ps-code" hidden><form class="cd" novalidate>' + head('<p class="sent"></p>')
-        + '<label><small>' + esc(T.pv_code) + '</small><input name="code" class="code-in" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••"></label>'
+        + '<label><small>' + esc(T.pv_code) + '</small><input name="code" class="code-in" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="••••••"></label>'
         + '<div class="msg" role="alert"></div>'
         + '<button class="btn big go" type="submit">' + esc(T.pv_confirm) + '</button>'
         + '<div class="code-links"><button type="button" class="link ps-chg">' + esc(T.pv_change) + '</button><button type="button" class="link ps-rs"></button></div>'
