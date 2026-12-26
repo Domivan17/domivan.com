@@ -361,6 +361,10 @@ a.store { opacity: 1; cursor: pointer; text-decoration: none; }
 .hint { margin: 0; color: var(--muted); font-size: 13.5px; text-align: center; }
 .msg { margin: -2px 0 0; color: #FFB4A8; font-size: 14px; font-weight: 600; line-height: 1.45; }
 .msg:empty { display: none; }
+/* The security check before a sign-in code (site.js withCaptcha): Turnstile is 65 high, 140 on a card under 300 wide. */
+.cap { container-type: inline-size; }
+.cap iframe { display: block; width: 100%; height: 74px; border: 0; color-scheme: dark; }
+@container (max-width: 299px) { .cap iframe { height: 150px; } }
 .msg.ok { color: #9BE3B5; }
 .link { border: 0; background: none; padding: 4px 0; font: inherit; font-size: 14.5px; font-weight: 700; color: var(--sky); cursor: pointer; }
 .link:hover { color: #fff; }

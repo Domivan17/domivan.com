@@ -363,10 +363,18 @@
   var TODAY = { windowHours: 3, minAheadHours: 3, stepMinutes: 30, lastStartHour: 21 };
   function todayWindows(zone, now) {
     var day = wallOf(now, zone), soonest = now.getTime() + TODAY.minAheadHours * 3600e3, out = [];
+    // The hour the autumn change repeats: "03:30" is two moments then, so no window starts in it (REC-19).
+    function twice(start, x) {
+      return [-1, 1].some(function (h) {
+        var w = wallOf(new Date(start.getTime() + h * 3600e3), zone);
+        return w.hour === x.hour && w.minute === x.minute;
+      });
+    }
     for (var m = 0; m <= TODAY.lastStartHour * 60; m += TODAY.stepMinutes) {
       var x = { year: day.year, month: day.month, day: day.day, hour: Math.floor(m / 60), minute: m % 60 };
       var start = wallMoment(x, zone), back = wallOf(start, zone);
       if (back.hour !== x.hour || back.minute !== x.minute) continue; // a reading the spring change skips
+      if (twice(start, x)) continue;
       if (start.getTime() >= soonest) out.push({ minutes: m, start: start, until: new Date(start.getTime() + TODAY.windowHours * 3600e3) });
     }
     return out;
@@ -2195,7 +2203,9 @@
 
   function keptRef() {
     var r = store.json(REF);
-    return r && REF_CODE.test(r.code) && Date.now() - r.t < REF_DAYS * 864e5 ? r : null;
+    if (r && REF_CODE.test(r.code) && Date.now() - r.t < REF_DAYS * 864e5) return r;
+    store.del(REF); // kept for 30 days, as the privacy page says: an older one goes (ST-12)
+    return null;
   }
   function keepRef(code, by) { store.set(REF, JSON.stringify({ code: code, by: by || null, t: Date.now() })); }
   function refBy(r) { return (r && r.by) || T.inv_partner; }
@@ -2359,10 +2369,89 @@
       && (/email_address_invalid|validation_failed/.test(e.code) || /email/i.test(e.message) && /invalid|validate/i.test(e.message));
   }
   function errText(e) {
+    if (e && /^captcha_/.test(e.code)) return T[{ captcha_load: 'cap_load', captcha_closed: 'cap_closed', captcha_page: 'cap_failed' }[e.code] || 'cap_refused'];
     if (!e || !e.status) return T.err_network;
     if (rateLimited(e)) return T.err_rate;
     return T.err_generic;
   }
+
+  // The security check before a sign-in code (REC-9, docs/captcha.md), as the apps have it
+  // (src/lib/captcha.ts): site/captcha.html in a frame in the box, only while the server's
+  // captcha_settings holds a site key. ask(token) sends the request, with the token when there is
+  // one. No key: as always. The check doesn't load or says no: Auth is asked all the same, for only
+  // its own switch makes the check count. captchaStop ends a check left standing.
+  var CAPTCHA_KEY = /^[0-3]x[0-9A-Za-z_-]{18,29}$/, captchaLast = '', captchaStop = noop;
+  // The site key, '' when off. Not readable, or no answer in five seconds: the one read before.
+  function captchaKey() {
+    return new Promise(function (ok) {
+      setTimeout(function () { ok(captchaLast); }, 5000);
+      fetch(SB + '/rest/v1/captcha_settings?select=site_key', { headers: { apikey: KEY } })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (rows) {
+          var k = rows && rows[0] ? rows[0].site_key : null;
+          if (k === '' || typeof k === 'string' && CAPTCHA_KEY.test(k)) captchaLast = k;
+          ok(captchaLast);
+        })
+        .catch(function () { ok(captchaLast); });
+    });
+  }
+  function captchaSolve(box, key) {
+    captchaStop();
+    return new Promise(function (ok, no) {
+      var f = d.createElement('iframe'), timer = setTimeout(function () { end('captcha_load'); }, 20000);
+      function end(code, token) {
+        if (!f) return;
+        clearTimeout(timer);
+        window.removeEventListener('message', hear);
+        f.remove(); f = null;
+        box.hidden = true;
+        captchaStop = noop;
+        if (token) return ok(token);
+        var e = new Error(code); e.code = code; no(e);
+      }
+      function hear(ev) {
+        if (!f || ev.origin !== location.origin || ev.source !== f.contentWindow) return;
+        var m = null;
+        try { m = JSON.parse(ev.data); } catch (e) {}
+        if (!m) return;
+        if (m.captcha === 'ready') clearTimeout(timer);
+        else if (m.captcha === 'token' && m.token) end('', String(m.token));
+        else if (m.captcha === 'load') end('captcha_load');
+        else if (m.captcha === 'failed') end('captcha_page');
+      }
+      captchaStop = function () { end('captcha_closed'); };
+      window.addEventListener('message', hear);
+      f.title = T.cap_h;
+      f.src = '/captcha.html#k=' + encodeURIComponent(key) + '&l=' + T.lang + '&t=dark';
+      box.hidden = false;
+      box.appendChild(f);
+    });
+  }
+  function withCaptcha(box, ask) {
+    // Auth refused for want of a token, or this one: by its code or, from an older Auth, its words.
+    function send(token) {
+      return ask(token).catch(function (e) {
+        if (e && (e.code === 'captcha_failed' || e.status && /captcha/i.test(e.message))) e.code = 'captcha_refused';
+        throw e;
+      });
+    }
+    function wanted(e) { return !!e && e.code === 'captcha_refused'; }
+    function checked(key) {
+      return captchaSolve(box, key).then(send, function (problem) {
+        if (problem.code === 'captcha_closed') throw problem;
+        return send('').catch(function (e) { throw wanted(e) ? problem : e; });
+      });
+    }
+    return captchaKey().then(function (key) {
+      if (key) return checked(key);
+      return send('').catch(function (e) {
+        if (!wanted(e)) throw e;
+        // Switched on since the key was read. Still no key: no check could be shown, and it says so.
+        return captchaKey().then(function (now) { if (now) return checked(now); e.code = 'captcha_load'; throw e; });
+      });
+    });
+  }
+
   // A booking refused for a reason the function names (create-order's { code, params }): the
   // apps' own words for it (T.refusals, from their language files, see build-site.py), the
   // numbers filled in and a van class by its name. Null for any other failure.
@@ -3177,7 +3266,7 @@
       + '<form class="em" novalidate>'
       + (tab === 'create' ? field('full_name', T.f_name, 'text', 'name', T.ph_name, TEXT_MAX.full_name) : '')
       + field('email', T.f_email, 'email', 'email', T.ph_email)
-      + '<div class="msg" role="alert"></div>'
+      + '<div class="cap" hidden></div><div class="msg" role="alert"></div>'
       + '<button class="btn big go" type="submit">' + esc(T.send) + '</button>'
       + '<p class="hint">' + esc(T.hint) + '</p>'
       + '</form></div>';
@@ -3267,7 +3356,7 @@
       + '<div class="pane" data-pane="code"><form class="cd" novalidate>'
       + '<div class="code-head"><span class="mail">' + MAIL + '</span><div><h3>' + esc(T.code_h) + '</h3><p class="sent"></p></div></div>'
       + '<label><small>' + esc(T.f_code) + '</small><input name="code" class="code-in" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="••••••"></label>'
-      + '<div class="msg" role="alert"></div>'
+      + '<div class="cap" hidden></div><div class="msg" role="alert"></div>'
       + '<button class="btn big go" type="submit">' + esc(T.verify) + '</button>'
       + '<div class="code-links"><button type="button" class="link chg">' + esc(T.change_email) + '</button><button type="button" class="link rs"></button></div>'
       + '</form></div>'
@@ -3291,6 +3380,7 @@
     function show(name, dir, instant) {
       var to = P[name];
       if (to === cur) return;
+      captchaStop(); // a security check left standing on the pane that goes
       el.classList.toggle('is-me', !AUTH[name]);
       var solo = el.parentNode && el.parentNode.classList.contains('solo'); // the card is as tall as its step
       swap(panes, cur, to, dir, instant || !el.isConnected || el.classList.contains('off'), null, solo ? panes.offsetHeight : null);
@@ -3338,13 +3428,16 @@
       if (e.target.name === 'email') $$('.em [name=email]', el).forEach(function (i) { if (i !== e.target) i.value = e.target.value; });
     });
 
-    function otp(em, t, nm) {
+    function otp(em, t, nm, pane) {
       var body = { email: em, create_user: t === 'create' };
       if (t === 'create') body.data = { full_name: nm };
       // Log in with an address that has no account reads exactly like one with a code on its
       // way (code_sent_login: "If ... has a DomiVan account"), so the page tells nobody which
       // addresses have an account (review 7, PRV-4).
-      return api('/auth/v1/otp', body).catch(function (e) { if (t === 'login' && noUser(e)) return null; throw e; });
+      return withCaptcha($('.cap', pane), function (token) {
+        if (token) body.gotrue_meta_security = { captcha_token: token };
+        return api('/auth/v1/otp', body);
+      }).catch(function (e) { if (t === 'login' && noUser(e)) return null; throw e; });
     }
     // Log in with an email that has no account yet.
     function noUser(e) {
@@ -3360,7 +3453,7 @@
       if (btn.disabled) return;
       msg(pane, '');
       busy(btn, true, T.sending);
-      otp(em, t, nm).then(function () {
+      otp(em, t, nm, pane).then(function () {
         email = em; fullName = nm; codeTab = t;
         // A narrow phone breaks a long address before the @, not inside the domain.
         $('.sent', P.code).innerHTML = esc(t === 'login' ? T.code_sent_login : T.code_sent).replace('{email}', '<b>' + esc(em).replace('@', '<wbr>@') + '</b>');
@@ -3411,7 +3504,7 @@
       var b = this;
       if (b.disabled) return;
       b.disabled = true;
-      otp(email, codeTab, fullName).then(function () { msg(P.code, T.resent, null, 'ok'); startTimer(); }, function (e) {
+      otp(email, codeTab, fullName, P.code).then(function () { msg(P.code, T.resent, null, 'ok'); startTimer(); }, function (e) {
         if (rateLimited(e)) { startTimer(waitFor(e)); return msg(P.code, T.err_wait); } // count down to when Supabase allows it
         msg(P.code, errText(e)); b.disabled = false;
       });
@@ -4747,10 +4840,12 @@
       setTimeout(function () { a.setAttribute('href', href); });
       return;
     }
+    // On an iPhone or iPad an App Store button opens the store in its owner's own country (noCountry).
     // From an ad: the DomiVan Driver store buttons (home, /get) and the Join page's buttons to /get
-    // carry its tags; the address goes back right after, like the Transporters buttons'.
+    // carry its tags. The address goes back right after, like the Transporters buttons'.
     var was = a.getAttribute('href'), r = AD && keptRef();
-    var tagged = adHref(was, AD, DRIVER_APP, r ? r.code : '', APPLE_PT);
+    var to = was && appleDevice() ? noCountry(was) : was;
+    var tagged = adHref(to, AD, DRIVER_APP, r ? r.code : '', APPLE_PT) || to;
     if (tagged && tagged !== was) {
       cancelAutoClose();
       a.setAttribute('href', tagged);
@@ -4810,15 +4905,21 @@
   // site says Macintosh, but has a touch screen), Android phones and tablets; '' for anything else,
   // and while that store has no app yet.
   function storeFor() {
-    var ua = navigator.userAgent || '';
-    if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return DRIVER_APP.ios;
-    if (/Android/.test(ua)) return DRIVER_APP.android;
+    if (appleDevice()) return DRIVER_APP.ios;
+    if (/Android/.test(navigator.userAgent || '')) return DRIVER_APP.android;
     return '';
   }
+  function appleDevice() {
+    var ua = navigator.userAgent || '';
+    return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  }
+  // An App Store link without the country and the language the page's buttons name (APPLE_COUNTRIES in
+  // scripts/build-site.py): a computer needs the country, an iPhone or iPad opens its own store.
+  function noCountry(href) { return href.replace(/^(https:\/\/apps\.apple\.com)\/[a-z]{2}(\/app\/\w+)(\?l=[\w-]+)?$/, '$1$2'); }
 
   // The ad's tags in a page address ('?utm_source=meta&utm_campaign=ro-drivers&utm_content=v1'): each
   // of the three only when it is 1 to 40 letters, digits, - or _; anything else is dropped. null when
-  // none is left. scripts/app-tests/ad-tags.test.mjs runs adTags, storeLink and adHref.
+  // none is left. scripts/app-tests/ad-tags.test.mjs runs adTags, storeLink, adHref and noCountry.
   function adTags(search) {
     if (typeof URLSearchParams !== 'function') return null;
     var q = new URLSearchParams(search || ''), tags = null;
@@ -4852,7 +4953,7 @@
   // for its own way on to the store. apps: DRIVER_APP.
   function adHref(href, tags, apps, code, pt) {
     if (!tags || !href) return '';
-    if (href === apps.ios || href === apps.android) return storeLink(href, tags, code, pt);
+    if (noCountry(href) === apps.ios || href === apps.android) return storeLink(href, tags, code, pt);
     if (!GET_PATH.test(href)) return '';
     return href + '?' + ['utm_source', 'utm_campaign', 'utm_content'].filter(function (k) { return tags[k]; })
       .map(function (k) { return k + '=' + tags[k]; }).join('&');
